@@ -8,6 +8,7 @@ Replays a recorded corpus of your agent's real tool calls against a NEW version 
 - uses: Paraphern/rugsnare-canary-action@v0.4.0
   with:
     server-name: my-server
+    rugsnare-ref: v1.7.2
     command: npx -y some-mcp@2.0.0   # the NEW version to test
 ```
 
