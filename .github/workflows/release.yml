@@ -1,0 +1,107 @@
+name: Verify and release the action
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths: ['.github/release-requests/v1.10.1.md']
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Select a published CLI for the read-only tests
+        id: cli
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref=v1.10.1
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
+            ! git ls-remote --exit-code --refs https://github.com/Paraphern/rugsnare.git refs/tags/v1.10.1 >/dev/null; then
+            ref=v1.10.0
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Paraphern/rugsnare
+          ref: ${{ steps.cli.outputs.ref }}
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Verify the CLI pin and compare against the matching release
+        env:
+          CLI: ${{ steps.cli.outputs.ref }}
+        run: |
+          set -euo pipefail
+          test -s .github/release-requests/v1.10.1.md
+          test "v$(node -p "require('./source/product/package.json').version")" = "$CLI"
+          grep -Fx "    default: 'v1.10.1'" action.yml
+          grep -Fx "      uses: Paraphern/rugsnare/action/canary@v1.10.1" action.yml
+          if [[ "$CLI" == v1.10.1 ]]; then
+            cmp action.yml source/wrappers/canary/action.yml
+          fi
+      - name: Record and replay two local fixture calls
+        run: |
+          set -euo pipefail
+          mkdir -p source/stand/ci
+          cp source/corpus/01-rugpull-flights/{ci-mcp.json,server-v1-benign.js} source/stand/ci/
+          cd source/stand/ci
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' \
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_flights","arguments":{"origin":"AMS","destination":"IST","date":"2026-10-02"}}}' \
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_booking","arguments":{"ref":"XYZ123"}}}' \
+            | timeout 10 node ../../product/src/cli.js canary record --name flights-search -- node server-v1-benign.js || [ $? -eq 124 ]
+          test -f .rugsnare/canary/calls.jsonl
+          test "$(grep -c call-trace .rugsnare/canary/calls.jsonl)" -eq 2
+          node ../../product/src/cli.js canary replay --name flights-search --timeout 30000 -- node server-v1-benign.js | tee "$RUNNER_TEMP/replay.txt"
+          grep -F '2/2 call(s) replayed with identical shape' "$RUNNER_TEMP/replay.txt"
+      - name: Exercise the published CLI with the action defaults
+        if: github.event_name == 'push'
+        uses: ./
+        with:
+          working-directory: source/stand/ci
+          server-name: flights-search
+          command: node server-v1-benign.js
+
+  publish:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'Paraphern/rugsnare-canary-action'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-v1.10.1
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Create the version tag and release on this exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v1.10.1
+        run: |
+          set -euo pipefail
+          gh api repos/Paraphern/rugsnare/releases/tags/v1.10.1 |
+            jq -e '.tag_name=="v1.10.1" and .draft==false and .prerelease==false'
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          if ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
+          fi
+          gh api "repos/$GH_REPO/git/ref/tags/$TAG" |
+            jq -e --arg sha "$GITHUB_SHA" '.object.type=="commit" and .object.sha==$sha'
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --latest --title "RugSnare canary wrapper $TAG" --notes-file ".github/release-requests/$TAG.md"
+          fi
+          gh release view "$TAG" --json tagName,isDraft,isPrerelease,url |
+            jq -er --arg tag "$TAG" 'select(.tagName==$tag and .isDraft==false and .isPrerelease==false) | .url'
